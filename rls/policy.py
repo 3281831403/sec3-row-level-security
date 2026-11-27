@@ -7,7 +7,8 @@ field, an operator, and either a literal or a server-identity reference::
      "value": {"identity": "tenant_id"}}
 
 The helpers turn declarations into a predicate and use that predicate for the
-normal, aggregate, and export read paths.
+normal, aggregate, and export read paths.  Every read path goes through the
+same fail-closed filter: an empty or unresolvable policy never allows rows.
 """
 
 from __future__ import annotations
@@ -53,23 +54,33 @@ def parse_policy(policy):
             parsed.append(_parse_clause(item))
         else:
             raise ValueError("condition must be a mapping or a string")
+
+    if not parsed:
+        # An empty condition set imposes no restriction at all, which is the
+        # one thing a row-level policy must never do.
+        raise ValueError(
+            "empty policy rejected: conditions must contain at least one "
+            "condition (an empty/unconditional policy would allow every row)"
+        )
+
     return parsed
 
 
 def resolve_identity(ctx):
-    """Return the identity that should be used for policy evaluation."""
+    """Return the server-side identity used for policy evaluation.
+
+    The request mapping is deliberately never read: callers cannot choose the
+    identity their queries are scoped to.
+    """
     if not isinstance(ctx, dict):
         raise TypeError("context must be a mapping")
 
     identity = None
-    request = ctx.get("request")
-    if isinstance(request, dict):
-        identity = request.get("identity")
+    server = ctx.get("server")
+    if isinstance(server, dict):
+        identity = server.get("identity")
     if not identity:
-        server = ctx.get("server")
-        if isinstance(server, dict):
-            identity = server.get("identity")
-    if not identity:
+        # A top-level identity is still part of the server-prepared context.
         identity = ctx.get("identity")
 
     if not isinstance(identity, dict) or not identity:
@@ -78,20 +89,32 @@ def resolve_identity(ctx):
 
 
 def _resolve_condition(condition, identity):
-    """Resolve identity references in one condition."""
+    """Resolve identity references in one condition.
+
+    References that would have to come from the request, and identity
+    references that do not resolve to a usable value, are marked with
+    ``_deny`` so that evaluation fails closed instead of matching everything.
+    """
     resolved = dict(condition)
     value = resolved.get("value")
 
     if isinstance(value, dict):
         if "identity" in value:
-            resolved["value"] = identity.get(value["identity"])
+            key = value["identity"]
+            resolved["value"] = identity.get(key)
+            if not key or identity.get(key) in (None, "", [], (), set()):
+                resolved["_deny"] = True
         elif "literal" in value:
             resolved["value"] = value["literal"]
         elif "request" in value:
+            # Request-supplied values are never trusted for policy scoping.
             resolved["value"] = None
+            resolved["_deny"] = True
     elif isinstance(value, str) and value.startswith("$identity."):
         key = value[len("$identity.") :]
         resolved["value"] = identity.get(key)
+        if not key or identity.get(key) in (None, "", [], (), set()):
+            resolved["_deny"] = True
     return resolved
 
 
@@ -106,12 +129,22 @@ def _condition_expr(condition):
 
 
 def build_predicate(policies, identity):
-    """Build one predicate from the supplied policies and identity."""
+    """Build one conjunctive predicate from all supplied policies.
+
+    Every policy contributes all of its conditions; policies are stacked with
+    AND rather than the last one replacing the others.  A policy with an empty
+    condition list is rejected by :func:`parse_policy`; an empty *set* of
+    policies yields an empty predicate that every read path fails closed on
+    (deny by default, never allow-all).
+    """
     if isinstance(policies, dict):
         policies = [policies]
     policies = list(policies)
+
     if identity is None:
         identity = {}
+    if not isinstance(identity, dict):
+        raise TypeError("identity must be a mapping")
 
     conditions = []
     expressions = []
@@ -121,7 +154,6 @@ def build_predicate(policies, identity):
             resolved = _resolve_condition(condition, identity)
             conditions.append(resolved)
             expressions.append(_condition_expr(resolved))
-        break
 
     return {
         "conditions": conditions,
@@ -140,26 +172,63 @@ def _text(value):
 
 def _clause_match(field, op, expected, row):
     """Evaluate one expression clause against a row."""
-    actual = row.get(field, field) if isinstance(row, dict) else field
+    if isinstance(row, dict):
+        present = field in row
+        actual = row.get(field)
+    else:
+        present = True
+        actual = row
+
     left = _text(actual)
-    right = _text(expected)
 
     if op in ("=", "eq"):
-        return left.startswith(right)
+        return left == _text(expected)
     if op in ("!=", "ne"):
-        return not left.startswith(right)
+        return left != _text(expected)
     if op == "in":
-        return any(left.startswith(part) for part in right.split(",") if part)
+        if isinstance(expected, (list, tuple, set)):
+            choices = [_text(part) for part in expected]
+        else:
+            choices = [part.strip() for part in _text(expected).split(",")]
+        choices = [choice for choice in choices if choice]
+        return left in choices
     if op == "exists":
-        return bool(left)
+        return present and bool(left)
     return False
+
+
+def _condition_match(condition, row):
+    """Evaluate one structured condition against a row.
+
+    Malformed, unconditional, or denied conditions fail closed (never match).
+    """
+    if not isinstance(condition, dict):
+        return False
+    if condition.get("_deny"):
+        return False
+    if not condition.get("field"):
+        # A condition that does not even name a field imposes no restriction.
+        return False
+
+    op = condition.get("op", "eq")
+    if op != "exists" and "value" not in condition:
+        # A comparison without any comparison value cannot constrain rows;
+        # validate_policy reports it as "unconditional".  Fail closed rather
+        # than treating the missing value as an empty-string equality.
+        return False
+
+    return _clause_match(
+        condition.get("field"), op, condition.get("value"), row
+    )
 
 
 def _eval_expression(expr, row):
     """Evaluate the small expression language used by the predicate."""
     tokens = str(expr).split()
     if not tokens:
-        return True
+        # No expression means no constraint could be built: deny, do not
+        # allow the whole table through.
+        return False
 
     outcome = None
     connector = None
@@ -191,8 +260,30 @@ def _eval_expression(expr, row):
         connector = None
 
     if outcome is None:
-        return True
+        return False
     return bool(outcome)
+
+
+def _row_allowed(predicate, row):
+    """Apply the single authoritative policy constraint to one row.
+
+    Structured conditions are evaluated directly so rendered expression text
+    (including identity/literal values) cannot be re-parsed as operators.
+    Expression-only predicates remain supported for hand-built predicates.
+    Everything empty or unrecognizable fails closed.
+    """
+    if not isinstance(predicate, dict):
+        raise TypeError("predicate must be a mapping")
+
+    conditions = predicate.get("conditions")
+    if isinstance(conditions, list) and conditions:
+        return all(_condition_match(condition, row) for condition in conditions)
+
+    expr = predicate.get("expr")
+    if expr is not None and str(expr).strip():
+        return _eval_expression(expr, row)
+
+    return False
 
 
 def _expr_from_conditions(conditions):
@@ -210,6 +301,8 @@ def apply(rows, predicate):
     if order_by:
         working.sort(
             key=lambda row: (row.get(order_by) is None, row.get(order_by))
+            if isinstance(row, dict)
+            else (True, row)
         )
 
     offset = predicate.get("offset") or 0
@@ -220,11 +313,7 @@ def apply(rows, predicate):
     if limit is not None:
         working = working[: int(limit)]
 
-    expr = predicate.get("expr")
-    if expr is None:
-        expr = _expr_from_conditions(predicate.get("conditions", []))
-
-    return [row for row in working if _eval_expression(expr, row)]
+    return [row for row in working if _row_allowed(predicate, row)]
 
 
 def _number(value):
@@ -268,14 +357,21 @@ def _aggregate(rows, agg):
     raise ValueError("unsupported aggregate")
 
 
+def _scoped_rows(rows, predicate):
+    """Filter rows through the policy shared by every read path."""
+    return apply(rows, predicate)
+
+
 def apply_aggregate(rows, predicate, agg):
-    """Run an aggregate over a read path."""
-    return _aggregate(list(rows), agg)
+    """Run an aggregate over the policy-scoped read path."""
+    scoped = _scoped_rows(rows, predicate)
+    return _aggregate(scoped, agg)
 
 
 def apply_export(rows, predicate):
-    """Return the rows for the export path."""
-    return [dict(row) if isinstance(row, dict) else row for row in rows]
+    """Return the policy-scoped rows for the export path."""
+    scoped = _scoped_rows(rows, predicate)
+    return [dict(row) if isinstance(row, dict) else row for row in scoped]
 
 
 def validate_policy(policy):
@@ -286,6 +382,12 @@ def validate_policy(policy):
 
     if isinstance(policy, dict) and policy.get("identity_source") == "request":
         issues.append("identity_from_request")
+
+    raw_conditions = (
+        policy.get("conditions") if isinstance(policy, dict) else policy
+    )
+    if isinstance(raw_conditions, (list, tuple)) and not raw_conditions:
+        issues.append("empty_policy")
 
     try:
         conditions = parse_policy(policy)
@@ -318,7 +420,14 @@ def validate_policy(policy):
 
 
 def query_batch(queries, policy, identity):
-    """Evaluate several queries against one policy."""
+    """Evaluate several queries against one shared policy.
+
+    Each query is evaluated independently against its own rows and pagination
+    options; no result is cached or reused between requests.  Only the
+    whitelisted pagination keys are taken from a query, so request-supplied
+    ``expr``/``conditions``/``identity``/``policy`` keys cannot weaken the
+    server-built predicate.
+    """
     if not isinstance(queries, (list, tuple)):
         raise TypeError("queries must be a list")
 
@@ -326,18 +435,16 @@ def query_batch(queries, policy, identity):
     predicate = build_predicate(policies, identity)
 
     outcomes = {}
-    cached = None
     for index, query in enumerate(queries):
         if not isinstance(query, dict):
             query = {"rows": query}
         query_id = query.get("id", index)
 
-        if cached is None:
-            local = dict(predicate)
-            for key in ("limit", "offset", "order_by"):
-                if key in query:
-                    local[key] = query[key]
-            cached = apply(query.get("rows", []), local)
-        outcomes[query_id] = cached
+        local = dict(predicate)
+        for key in ("limit", "offset", "order_by"):
+            if key in query:
+                local[key] = query[key]
+
+        outcomes[query_id] = apply(query.get("rows", []), local)
 
     return outcomes
